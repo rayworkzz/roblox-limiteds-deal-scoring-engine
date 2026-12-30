@@ -26,12 +26,15 @@ class Config:
     scan_interval_min: float = 60.0         # wait about an hour between full sweeps
     request_delay_s: float = 2.0            # at least 2 s between any two HTTP requests
     request_jitter_s: float = 1.5           # plus up to 1.5 s random extra, so timing isn't robotic
+    catalog_min_price: int = 15_000         # skip cheaper listings (15k = 70% off a 50k item)
+    catalog_creator_id: int = 1             # 1 = made by Roblox; 0 = also scan player-made limiteds
     catalog_page_size: int = 30             # items per catalog page (Roblox allows 10, 28 or 30)
     max_catalog_pages: int = 60             # stop after this many pages per sweep
     max_rap_lookups_per_sweep: int = 150    # budget for stage 2 (RAP refresh) each sweep
     rap_refresh_h: float = 12.0             # refresh RAP/history for tracked items every 12 h
     low_rap_recheck_h: float = 48.0         # items below min_rap are only re-checked every 48 h
     candidate_rap_max_age_h: float = 1.0    # a candidate's RAP must be < 1 h old before alerting
+    rate_limit_rest_min: float = 30.0       # pause this long if Roblox keeps answering 429
     watchlist_file: str = "watchlist.txt"   # optional extra asset IDs, one per line
 
 

@@ -3,12 +3,13 @@
 Pipeline for one item:
   1. short_term_trend()  last 5 sales, log-linear regression          (done)
   2. long_features()     EMA/MACD, RSI, 90d trend, volatility, drawdown, liquidity   (done)
-  3. seasonal_tilt()     month-of-year effect (needs ~18 months of data)          (TODO)
-  4. performance()       blend into a 1-10 score P                     (3 of 7 parts so far)
+  3. seasonal_tilt()     month-of-year effect (needs ~18 months of data)          (done)
+  4. performance()       blend into a 1-10 score P                     (done)
   5. factor + threshold                                                (done)
-  6. DealNet             neural net grades the deal 0-100   (TODO - simple rule for now)
+  6. DealNet             neural net grades the deal 0-100              (done)
 """
 import math                                  # tanh, sqrt for single numbers
+from datetime import date                    # calendar maths for seasonality and liquidity
 
 import numpy as np                           # arrays, logs, least-squares fitting
 
@@ -72,7 +73,7 @@ def short_term_trend(rap_ref, sales):
 
 
 # ====================================================================== 2. long-term features
-def long_features(prices, volumes):
+def long_features(prices, volumes, days=None):
     """Stock-style indicators from the daily history. Returns None if fewer than 30 points."""
     p = np.asarray(prices, dtype=float)      # daily average prices as a float array
     p = p[p > 0]                             # drop bad (zero) points so logs/ratios are safe
@@ -82,6 +83,11 @@ def long_features(prices, volumes):
         v = np.asarray(volumes[-len(p):], dtype=float)  # ...line it up with the last len(p) prices
     else:                                    # no volume data at all
         v = np.zeros(len(p))                 # treat as zero sales/day
+    avg_vol = float(v[-30:].mean())          # average sales per stored day
+    if days and len(volumes):                # with dates we can count days that had no sales too
+        end = date.fromisoformat(days[-1]).toordinal()  # newest day in the history
+        avg_vol = sum(q for d, q in zip(days, volumes)
+                      if end - date.fromisoformat(d).toordinal() < 30) / 30.0
     lp = np.log(p)                           # log prices: differences become % returns
     w = lp[-90:]                             # last 90 days of log price (or fewer if less exists)
     slope90 = float(np.polyfit(np.arange(len(w)), w, 1)[0])  # trend: log-price change per day
@@ -93,29 +99,40 @@ def long_features(prices, volumes):
         "vol": float(rets.std()) if len(rets) > 1 else 0.0,  # volatility = std of daily log returns
         "drawdown": float(1 - p[-1] / p[-180:].max()),       # how far below the 6-month peak we are
         "med30": float(np.median(p[-30:])),                  # robust "normal price" for the last month
-        "avg_vol": float(v[-30:].mean()),                    # average sales per day: liquidity
+        "avg_vol": float(avg_vol),                           # average sales per day: liquidity
         "n": int(len(p)),                                    # number of points used
     }
 
 
-# ====================================================================== 3. seasonality (TODO)
-# seasonal_tilt(days, prices, today)   (return None if fewer than ~540 days)
-#   # detrend: fit log(price) = a + b * t, resid = log(price) - (a + b * t)
-#   # for each calendar month m: idx[m] = mean(resid in month m) * k / (k + 2)
-#   #   where k = number of distinct years seen (shrinks months with little data)
-#   # tilt = idx[next month] - idx[this month]
+# ====================================================================== 3. seasonality
 def seasonal_tilt(days, prices, today=None):
-    """Not implemented yet: always 'not enough data'."""
-    return None                              # None = performance() leaves seasonality out
+    """Expected log-price change from this calendar month to the next.
+
+    Returns None with less than ~18 months of history (newer items won't have that much).
+    """
+    pts = [(date.fromisoformat(d), p) for d, p in zip(days, prices) if p and p > 0]
+    if len(pts) < 60 or (pts[-1][0] - pts[0][0]).days < 540:  # too few points or too short a span
+        return None
+    t = np.array([d.toordinal() for d, _ in pts], dtype=float)  # real dates, so gaps are handled
+    t -= t[0]                                # start at 0 to keep the fit numerically stable
+    y = np.log([p for _, p in pts])          # log prices
+    b, a = np.polyfit(t, y, 1)               # overall trend: y = a + b * t
+    resid = y - (a + b * t)                  # what's left once the trend is removed
+    idx = {}                                 # month -> how far above/below trend it usually is
+    for m in range(1, 13):
+        mask = np.array([d.month == m for d, _ in pts])
+        if mask.sum() >= 10:                 # a handful of sales says nothing about a month
+            k = len({d.year for d, _ in pts if d.month == m})  # distinct years seen
+            idx[m] = float(resid[mask].mean()) * k / (k + 2)   # shrink months with few years
+    now = (today or date.today()).month
+    nxt = now % 12 + 1                       # December wraps round to January
+    if now not in idx or nxt not in idx:     # one of the two months has too little data
+        return None
+    return idx[nxt] - idx[now]               # positive = next month is usually higher
 
 
 # ====================================================================== 4. performance score
-# Currently uses 3 of the 7 components (short, mom, trend).
-# TODO: add these components inside performance(), each in [-1, 1], + = good:
-#   # dd     = 1 - 2 * tanh(drawdown / 0.3)
-#   # vol    = clip((0.03 - vol) / 0.03, -1, 1)
-#   # liq    = clip(2 * (log1p(avg_vol) / log1p(20) - 0.5), -1, 1)
-#   # season = tanh(tilt / 0.08)          (only when seasonal_tilt() isn't None)
+# Seven components, each in [-1, 1], + = good. Missing ones are left out and the rest re-weighted.
 WEIGHTS = {"short": 0.25, "mom": 0.20, "trend": 0.15, "dd": 0.10,
            "season": 0.10, "vol": 0.10, "liq": 0.10}  # how much each component counts
 
@@ -126,7 +143,11 @@ def performance(short, lf, season):
     if lf:                                   # long-term features exist (>= 30 days of history)
         comps["mom"] = 0.7 * math.tanh(lf["macd"] * 10) + 0.3 * (lf["rsi"] - 50) / 50  # momentum
         comps["trend"] = math.tanh(lf["slope90"] * 30 / 0.05)  # 5% rise per 30 days -> 0.76
-        # TODO: comps["dd"], comps["vol"], comps["liq"] and (if season is not None) comps["season"]
+        comps["dd"] = 1 - 2 * math.tanh(lf["drawdown"] / 0.3)  # at the peak -> 1, 30% below -> -0.52
+        comps["vol"] = clip((0.03 - lf["vol"]) / 0.03, -1, 1)  # calm -> 1, 6%+ a day -> -1
+        comps["liq"] = clip(2 * (math.log1p(lf["avg_vol"]) / math.log1p(20) - 0.5), -1, 1)  # 20/day -> 1
+    if season is not None:                   # only with ~18 months of stored history
+        comps["season"] = math.tanh(season / 0.08)  # next month usually 8% higher -> 0.76
     wsum = sum(WEIGHTS[k] for k in comps)    # total weight of the components we actually have
     s = sum(WEIGHTS[k] * c for k, c in comps.items()) / wsum  # weighted average, in [-1, 1]
     p = 5.5 + 4.5 * clip(1.5 * s, -1, 1)     # map [-1, 1] onto [1, 10]; 1.5x stretches mid values
@@ -156,8 +177,8 @@ def assess(rap, price, base_pct, days, prices, volumes, today=None):
     """Everything the notifier needs to know about one item at one price."""
     ref = prices[-6] if len(prices) >= 6 else rap  # the price just before the last 5 sales
     short = short_term_trend(ref, prices)    # section 1
-    lf = long_features(prices, volumes)      # section 2 (None if < 30 days)
-    season = seasonal_tilt(days, prices, today)  # section 3 (None for now)
+    lf = long_features(prices, volumes, days)    # section 2 (None if < 30 days)
+    season = seasonal_tilt(days, prices, today)  # section 3 (None if < ~18 months)
     p, comps = performance(short, lf, season)    # section 4
     f = factor_from_perf(p)                  # section 5
     return {
@@ -171,7 +192,7 @@ def assess(rap, price, base_pct, days, prices, volumes, today=None):
 
 
 # ====================================================================== 6. deal grade
-# A simple rule grades deals for now. TODO: replace it with DealNet.
+# DealNet (below) grades deals; simple_score() is kept as a readable baseline.
 TIERS = [                                    # (min score, name, Discord colour as hex)
     (85, "Yellow", 0xF1C40F),
     (72, "Purple", 0x9B59B6),
@@ -190,32 +211,87 @@ def tier_for(score):
 
 
 def simple_score(a):
-    """Interim grade 0-100: how far the deal beats its threshold, plus item quality."""
+    """Baseline grade 0-100: how far the deal beats its threshold, plus item quality."""
     margin = clip((a["deal_pct"] - a["threshold"]) / 30.0, 0.0, 1.0)  # 30 points over -> maxed
     quality = (a["perf"] - 1) / 9            # 1-10 score rescaled to 0-1
     return 100.0 * (0.7 * margin + 0.3 * quality)  # 70% margin, 30% quality
 
 
-# TODO: DealNet - replaces simple_score()
-# Inputs (6):
-#   # margin  = clip((deal% - threshold) / 30, 0, 1.5)
-#   # depth   = clip(deal% / 60, 0, 1.5)
-#   # quality = (P - 5.5) / 4.5
-#   # liq     = clip(log1p(avg_vol) / log1p(20), 0, 1)
-#   # risk    = clip(vol / 0.06, 0, 1)
-#   # infl    = clip((rap / med30 - 1) / 0.5, 0, 1)        flags an inflated RAP
-# Network: 6 inputs -> 4 tanh hidden units -> 1 sigmoid output
-#   # h = tanh(W1 @ x + b1);  y = sigmoid(W2 @ h + b2);  score = 100 * y
-# Training (fit): plain SGD on log-loss
-#   # dz2 = y - target
-#   # dz1 = (dz2 * W2) * (1 - h^2)
-#   # W2 -= lr * dz2 * h;      b2 -= lr * dz2
-#   # W1 -= lr * outer(dz1, x); b1 -= lr * dz1
-# Then in main.py swap simple_score(a) for net.score(a).
+def net_inputs(a):
+    """The six numbers DealNet looks at, from an assess() result."""
+    lf = a["lf"]
+    if lf:
+        liq = clip(math.log1p(lf["avg_vol"]) / math.log1p(20), 0, 1)  # can you resell it?
+        risk = clip(lf["vol"] / 0.06, 0, 1)                           # how jumpy is the price?
+        infl = clip((a["rap"] / lf["med30"] - 1) / 0.5, 0, 1)         # RAP pushed above normal?
+    else:                                    # under 30 days of history: assume illiquid, some risk
+        liq, risk, infl = 0.0, 0.5, 0.0
+    return np.array([
+        clip((a["deal_pct"] - a["threshold"]) / 30, 0, 1.5),  # margin over the threshold
+        clip(a["deal_pct"] / 60, 0, 1.5),                     # raw depth of the discount
+        (a["perf"] - 5.5) / 4.5,                              # item quality, -1 to 1
+        liq, risk, infl,
+    ])
+
+
+class DealNet:
+    """6 inputs -> 4 tanh hidden units -> 1 sigmoid output, times 100."""
+
+    def __init__(self, seed=0):
+        rng = np.random.default_rng(seed)    # seeded: same start every run
+        self.W1 = rng.normal(0, 0.5, (4, 6))
+        self.b1 = np.zeros(4)
+        self.W2 = rng.normal(0, 0.5, 4)
+        self.b2 = 0.0
+
+    def _forward(self, x):
+        h = np.tanh(self.W1 @ x + self.b1)   # hidden layer
+        z = clip(float(self.W2 @ h + self.b2), -30, 30)  # clip so exp() can't overflow
+        return h, 1.0 / (1.0 + math.exp(-z))  # sigmoid output in (0, 1)
+
+    def score(self, a):
+        """Grade an assess() result 0-100."""
+        return 100.0 * self._forward(net_inputs(a))[1]
+
+    def loss(self, X, y):
+        """Mean log-loss over a data set."""
+        out = np.clip([self._forward(x)[1] for x in X], 1e-9, 1 - 1e-9)
+        return float(-(y * np.log(out) + (1 - y) * np.log(1 - out)).mean())
+
+    def fit(self, X, y, epochs=30, lr=0.05, seed=0):
+        """Plain stochastic gradient descent on log-loss."""
+        rng = np.random.default_rng(seed)
+        for _ in range(epochs):
+            for i in rng.permutation(len(X)):  # new random order each epoch
+                x = X[i]
+                h, out = self._forward(x)
+                dz2 = out - y[i]                          # output error
+                dz1 = (dz2 * self.W2) * (1 - h ** 2)      # pushed back through tanh
+                self.W2 -= lr * dz2 * h
+                self.b2 -= lr * dz2
+                self.W1 -= lr * np.outer(dz1, x)
+                self.b1 -= lr * dz1
+        return self
+
+
+def synthetic_training_set(n=2000, seed=0):
+    """Made-up deals graded by a hand-written rule (NOT real trade outcomes)."""
+    rng = np.random.default_rng(seed)
+    X = np.column_stack([rng.uniform(0, 1.5, n), rng.uniform(0.2, 1.5, n), rng.uniform(-1, 1, n),
+                         rng.uniform(0, 1, n), rng.uniform(0, 1, n),
+                         rng.uniform(0, 1, n) * (rng.random(n) < 0.5)])  # half have a normal RAP
+    # good: margin, depth, quality, liquidity.  bad: risk, inflated RAP
+    y = 0.22 + X @ np.array([0.45, 0.15, 0.15, 0.10, -0.15, -0.30])
+    return X, np.clip(y, 0.02, 0.98)
+
+
+def trained_net():
+    """A DealNet trained on the synthetic set. Takes about a second, once at startup."""
+    return DealNet().fit(*synthetic_training_set())
 
 
 # ======================================================================================
-# HOW THE FINISHED PARTS WORK (basics, section 1, section 2)
+# HOW THIS FILE WORKS
 # --------------------------------------------------------------------------------------
 # BASICS
 #   deal_pct: the discount vs RAP. RAP 50,000 and price 30,000 -> 40% off.
@@ -258,4 +334,14 @@ def simple_score(a):
 #
 #   Returning None when there's too little data lets the scoring step simply drop
 #   these components instead of guessing.
+#
+# SECTION 3 - SEASONALITY
+#   Remove the straight-line trend, then see which calendar months usually sit above or
+#   below it. k/(k+2) shrinks months seen in only a year or two, as they may be flukes.
+#
+# SECTION 6 - DEALNET
+#   There are no real "was this a good deal?" labels yet, so the network is trained to
+#   copy a hand-written rule over made-up deals. It is therefore a smooth version of that
+#   rule, not something learned from the market. Once the alerts and snapshots tables hold
+#   real outcomes, build X and y from them and call fit() with those instead.
 # ======================================================================================

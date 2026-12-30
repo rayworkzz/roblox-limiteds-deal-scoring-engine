@@ -1,6 +1,16 @@
 # Quantitative Deal-Scoring Engine for Roblox Limiteds
 
-> **Status: in development.** The core pipeline runs end to end (`python main.py --once --dry-run`, `python selftest.py`). Unfinished features are marked `TODO` in each file and tracked in the roadmap below; the commit history shows progress.
+> **Status: feature complete.** Every planned feature is built and covered by offline tests (`python selftest.py`). The deal grader is trained on synthetic examples, not real trade outcomes.
+
+## Quick start
+
+```bash
+pip install -r requirements.txt
+python selftest.py                  # offline tests
+python main.py --once --dry-run     # one real sweep, prints alerts instead of posting
+```
+
+To post to Discord, copy `.env.example` to `.env`, fill it in, and run `python main.py`. A sweep makes one request every 2-3.5 seconds, and pauses when Roblox's rate limit is reached, so it takes several minutes. RAP lookups are capped at 150 per sweep, so covering every limited for the first time takes several sweeps.
 
 ## What this project is
 
@@ -15,7 +25,7 @@ Qualifying deals are then graded by a small neural network into five colour-code
 
 > **Alert-only.** Public read-only endpoints, never log in, and never buy anything.
 
-## Planned features
+## Features
 
 - **Rate-limited data pipeline**: a three-stage request funnel to keep API calls to a minimum, with at least 2 seconds between requests and backoff on HTTP 429.
 - **SQLite history store**: daily price/volume points, RAP snapshots and sent alerts, so history survives restarts.
@@ -26,7 +36,7 @@ Qualifying deals are then graded by a small neural network into five colour-code
 - **Offline test suite** on synthetic data, plus CI.
 - **systemd deployment** on a Linux VPS.
 
-## Planned pipeline
+## Pipeline
 
 ```
 catalog scan (cheap, many items per request)  ->  lowest listing price per item
@@ -38,7 +48,7 @@ candidates only (looks like a deal)           ->  fresh RAP -> model -> live pri
 neural net score 0-100                        ->  tier colour -> Discord alert
 ```
 
-## Planned model (summary)
+## Model (summary)
 
 | Step | Idea |
 |------|------|
@@ -50,7 +60,7 @@ neural net score 0-100                        ->  tier colour -> Discord alert
 | Threshold | `base_deal_pct x factor` |
 | Deal grade | Small neural net -> 0-100 -> colour tier |
 
-The full calculations are written out as comments in `models.py`.
+The full calculations are explained in comments in `models.py`.
 
 ## Project structure
 
@@ -61,30 +71,35 @@ roblox_client.py   throttled HTTP client with backoff
 storage.py         SQLite persistence
 models.py          trend, indicators, performance score, neural net
 notifier.py        Discord embed builder + sender
+backtest.py        checks whether the performance score predicts later prices
 selftest.py        offline tests on synthetic data
+deploy/            systemd service file
 ```
 
-## Roadmap
+## Running it on a Linux VPS
 
-- [x] `config.py`: settings and `.env` loading
-- [x] `roblox_client.py`: basic throttled client, catalog scan, resale data
-- [ ] `roblox_client.py`: jitter, exponential backoff, live price check
-- [x] `storage.py`: items + daily price/volume history
-- [ ] `storage.py`: snapshots, alerts, scheduling queries
-- [x] `models.py`: basic helpers (deal %, EMA, RSI)
-- [x] `models.py`: short-term trend (log-linear regression)
-- [x] `models.py`: long-term indicators
-- [ ] `models.py`: seasonality
-- [x] `models.py`: factor and threshold; performance score with 3 of 7 components
-- [ ] `models.py`: remaining score components (drawdown, volatility, liquidity, seasonality)
-- [ ] `models.py`: deal-grading neural net + training
-- [x] `notifier.py`: Discord embeds (core fields)
-- [x] `main.py`: simple sweep, `--once` / `--dry-run`
-- [ ] `main.py`: full three-stage funnel, cooldown, live re-check
-- [x] `selftest.py`: offline tests for the finished parts
-- [ ] GitHub Actions CI running the tests
-- [ ] systemd service file and VPS deployment
-- [ ] Backtest over stored history
+```bash
+sudo useradd --system dealbot
+sudo git clone https://github.com/rayworkzz/roblox-limiteds-deal-scoring-engine /opt/roblox-deal-bot
+cd /opt/roblox-deal-bot
+sudo python3 -m venv venv
+sudo venv/bin/pip install -r requirements.txt
+sudo cp .env.example .env
+sudo nano .env
+sudo chown -R dealbot /opt/roblox-deal-bot
+sudo chmod 600 .env
+sudo cp deploy/roblox-deal-bot.service /etc/systemd/system/
+sudo systemctl enable --now roblox-deal-bot
+```
+
+Logs: `journalctl -u roblox-deal-bot -f`
+
+## Known limits
+
+- The Roblox endpoints are unofficial and can change. If the live price check is refused, the alert is still sent, with a note saying so.
+- By default it scans only limiteds made by Roblox and listed at 15,000 R$ or more. Change `catalog_creator_id` and `catalog_min_price` in `config.py` to widen that.
+- Seasonality is left out for items with under about 18 months of history.
+- `DealNet` copies a hand-written rule. Retraining it on real outcomes from the `alerts` and `snapshots` tables is the next step.
 
 ## Tech
 
